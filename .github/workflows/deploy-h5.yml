@@ -1,0 +1,141 @@
+name: Deploy H5
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-h5
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEPLOY_PATH: /home/workspace/lilishop/www/h5
+
+jobs:
+  build:
+    name: Build H5
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Point config at the deployed APIs
+        env:
+          BUYER_API_URL: ${{ vars.BUYER_API_URL }}
+          MANAGER_API_URL: ${{ vars.MANAGER_API_URL }}
+          IM_API_URL: ${{ vars.IM_API_URL }}
+          IM_WS_URL: ${{ vars.IM_WS_URL }}
+          IM_WEB_URL: ${{ vars.IM_WEB_URL }}
+          WAP_URL: ${{ vars.WAP_URL }}
+        run: |
+          has_error=0
+          for name in BUYER_API_URL MANAGER_API_URL IM_API_URL IM_WS_URL IM_WEB_URL WAP_URL; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::缺少 ${name} variable"
+              has_error=1
+            fi
+          done
+          [[ $has_error -eq 0 ]]
+          sed -i \
+            -e "s#https://buyer-api.pickmall.cn#${BUYER_API_URL}#g" \
+            -e "s#https://admin-api.pickmall.cn#${MANAGER_API_URL}#g" \
+            -e "s#https://im-api.pickmall.cn#${IM_API_URL}#g" \
+            config/api.js
+          sed -i \
+            -e "s#wss://im-api.pickmall.cn/lili/webSocket#${IM_WS_URL}#g" \
+            -e "s#https://m-b2b2c.pickmall.cn#${WAP_URL}#g" \
+            -e "s#https://im.pickmall.cn#${IM_WEB_URL}#g" \
+            config/config.js
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build H5
+        run: npm run build:h5
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h5-build
+          path: dist/build/h5
+          retention-days: 3
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to Tencent Cloud
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check secrets
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+          SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+        run: |
+          has_error=0
+          for pair in TENCENT_HOST:SSH_HOST TENCENT_USER:SSH_USER TENCENT_SSH_KEY:SSH_KEY; do
+            var="${pair#*:}"
+            if [[ -z "${!var}" ]]; then
+              echo "::error::缺少 ${pair%%:*} secret"
+              has_error=1
+            fi
+          done
+          [[ $has_error -eq 0 ]]
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: h5-build
+          path: dist/build/h5
+
+      - name: Setup SSH
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [[ -n "$SSH_KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/deploy_known_hosts
+          else
+            echo "::warning::未配置 TENCENT_KNOWN_HOSTS，主机指纹通过 ssh-keyscan 临时获取"
+            ssh-keyscan -T 10 -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/deploy_known_hosts
+            test -s ~/.ssh/deploy_known_hosts
+          fi
+
+      - name: Deploy via rsync
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+          ASSET_RETENTION_DAYS: 7
+        run: |
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          REMOTE="$SSH_USER@$SSH_HOST"
+          test -f dist/build/h5/index.html
+          $SSH_CMD "$REMOTE" "mkdir -p '$DEPLOY_PATH'"
+          rsync -az -e "$SSH_CMD" dist/build/h5/assets "$REMOTE:$DEPLOY_PATH/"
+          rsync -az --delete --exclude='/assets/' -e "$SSH_CMD" dist/build/h5/ "$REMOTE:$DEPLOY_PATH/"
+          $SSH_CMD "$REMOTE" "find '$DEPLOY_PATH/assets' -type f -mtime +$ASSET_RETENTION_DAYS -delete"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/deploy_known_hosts
